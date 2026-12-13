@@ -18,13 +18,13 @@ pub struct Settings {
     pub screen_brightness: u8,    // 0 ... 10                                  GG: oled_brightness
     pub screensaver: u8,          // 0 = dim, 1 = screen off, 2 = screensaver  GG: screensaver_mode
     pub screensaver_after_s: u16, // 30 ... 600, in 30 s steps                 GG: display_timeout
-    pub eq_preset: u8,            // 0..6 (see EQ_NAMES), or EQ_KEEP              GG: equalizer preset
+    pub eq_preset: u8,            // 0..6 (see EQ_NAMES), or EQ_KEEP           GG: equalizer preset
     pub dts: bool,                // Windows audio enhancements (DTS Headphone:X) on the Game output
 }
 
 /// Equalizer presets as the base station menu names them (mapped by hand: 7 and up do nothing).
+/// 6 is the base station's custom slot ("Profile 1" in its menu), holding the Clawd Tune curve.
 pub const EQ_NAMES: [&str; 7] = ["Balanced", "Immersion", "Performance", "Entertainment", "Music", "Voice", "Clawd"];
-// 6 is the base station's custom slot ("Profile 1" in its menu), holding the Clawd Tune curve.
 
 /// Equalizer value meaning "don't send; keep what the base station menu has".
 pub const EQ_KEEP: u8 = 255;
@@ -48,13 +48,11 @@ impl Default for Settings {
     }
 }
 
+/// Headset auto-off choices, in minutes (0 = never).
 pub const AUTO_OFF_CHOICES: [u8; 6] = [0, 10, 20, 30, 60, 90];
 
 fn file_path() -> PathBuf {
-    std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.join("arctis-settings.txt")))
-        .unwrap_or_else(|| PathBuf::from("arctis-settings.txt"))
+    crate::data_file("arctis-settings.txt")
 }
 
 impl Settings {
@@ -125,16 +123,12 @@ impl Settings {
     /// then `90 AA` if anything was sent to the base station.
     pub fn apply_changes(&self, prev: Option<&Settings>) -> Result<Vec<String>, String> {
         let p = prev.map(|p| p.steps());
-        let steps: Vec<(&str, u8, u8)> = self
-            .steps()
-            .into_iter()
-            .filter(|s| p.as_ref().map_or(true, |p| !p.contains(s)))
-            .collect();
+        let steps: Vec<(&str, u8, u8)> = self.steps().into_iter().filter(|s| p.as_ref().is_none_or(|p| !p.contains(s))).collect();
         let mut log = Vec::new();
         let mut failed = false;
         if !steps.is_empty() {
             let _io = hid::lock();
-            let dev = hid::Device::open(0x1038, 0x1290, 0).map_err(|e| format!("Base station not found: {e}"))?;
+            let dev = hid::open_base().map_err(|e| format!("Base station not found: {e}"))?;
             for (name, cmd, value) in steps {
                 match dev.command(&[cmd, 0xAA, value]) {
                     Ok(()) => log.push(format!("ok    {name} = {value}")),
@@ -165,7 +159,11 @@ impl Settings {
                 }
             }
         }
-        if failed { Err(log.join("\n")) } else { Ok(log) }
+        if failed {
+            Err(log.join("\n"))
+        } else {
+            Ok(log)
+        }
     }
 
     /// The base station commands for these settings: (name, command, value).
@@ -192,4 +190,48 @@ impl Settings {
 /// Rounds up to the next 30 s step, within 30 ... 600.
 pub fn snap_30(s: u16) -> u16 {
     (s.div_ceil(30) * 30).clamp(30, 600)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The exact bytes sent to the base station. Only verified commands may be sent,
+    /// so any change here must be on purpose.
+    #[test]
+    fn command_bytes_are_unchanged() {
+        let cmds = |s: &Settings| s.steps().into_iter().map(|(_, c, v)| (c, v)).collect::<Vec<_>>();
+        assert_eq!(
+            cmds(&Settings::default()),
+            [(0x39, 0), (0x3C, 3), (0x3E, 9), (0x27, 1), (0x62, 0), (0x63, 0), (0x85, 9), (0x89, 0), (0x60, 9), (0x2E, 0)]
+        );
+        let custom = Settings {
+            sidetone: 5,
+            auto_off_min: 90,
+            mic_led: 10,
+            volume_limiter: false,
+            bt_auto_start: true,
+            bt_mute_in_calls: true,
+            screen_brightness: 10,
+            screensaver: 2,
+            screensaver_after_s: 600,
+            eq_preset: 6,
+            dts: false,
+        };
+        assert_eq!(
+            cmds(&custom),
+            [(0x39, 5), (0x3C, 9), (0x3E, 10), (0x27, 0), (0x62, 1), (0x63, 1), (0x85, 10), (0x89, 2), (0x60, 60), (0x2E, 6)]
+        );
+        // "Keep (menu)" sends no equalizer command at all.
+        let keep = Settings { eq_preset: EQ_KEEP, ..Settings::default() };
+        assert!(cmds(&keep).iter().all(|&(c, _)| c != 0x2E));
+    }
+
+    #[test]
+    fn settings_file_round_trip() {
+        let s = Settings { sidetone: 4, auto_off_min: 60, screensaver_after_s: 500, eq_preset: 3, dts: false, ..Settings::default() };
+        let text: String = s.fields().iter().map(|(k, v)| format!("{k} = {v}\n")).collect();
+        let back = Settings::parse(&text);
+        assert!(back == Settings { screensaver_after_s: 510, ..s });
+    }
 }

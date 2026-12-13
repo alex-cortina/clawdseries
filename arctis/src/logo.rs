@@ -1,12 +1,13 @@
 //! The app icon (window, taskbar, tray and the exe): the clawdseries ring logo.
 //! The ring with the top and left bars and the small dot, with Clawd (12 x 8, as on claude.dev)
-//! in the middle. Same geometry as the top-left logo in ui.html and art/clawd-ring-logo.html (v2):
-//! the left bar ends inside the ring (no bump), and Clawd is small enough to have room around him.
-//! The earlier icon (Clawd with a dark headset) is in art/icon-versions/.
+//! in the middle. Same geometry as the top-left logo in ui.html: the left bar ends inside the ring
+//! (no bump), and Clawd is small enough to have room around him.
+//! Also used by build.rs to make the .exe's icon file.
 
 const ORANGE: [u8; 3] = [217, 119, 87]; // Claude orange
 const EYE: [u8; 3] = [20, 20, 19];
 
+#[rustfmt::skip]
 const CLAWD: [&str; 8] = [
     "..XXXXXXXX..",
     "..XXXXXXXX..",
@@ -43,7 +44,7 @@ fn sample(u: f32, v: f32) -> Option<[u8; 3]> {
     // Clawd, in grid cells from his top-left corner.
     let (gx, gy) = ((x - (C.0 - 6.0 * CELL)) / CELL, (y - (C.1 - 4.0 * CELL)) / CELL);
     if gx >= 0.0 && gy >= 0.0 {
-        let in_eye_row = gy >= EYE_ROW && gy < EYE_ROW + 1.0;
+        let in_eye_row = (EYE_ROW..EYE_ROW + 1.0).contains(&gy);
         if in_eye_row && ((3.0..4.0).contains(&gx) || (8.0..9.0).contains(&gx)) {
             return Some(EYE);
         }

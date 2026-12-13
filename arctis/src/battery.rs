@@ -81,10 +81,7 @@ impl Default for State {
 }
 
 fn file_path() -> PathBuf {
-    std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.join("arctis-battery.txt")))
-        .unwrap_or_else(|| PathBuf::from("arctis-battery.txt"))
+    crate::data_file("arctis-battery.txt")
 }
 
 pub fn now() -> u64 {
@@ -150,10 +147,7 @@ impl State {
             self.online
         );
         let (pb, ps, pi, pc) = self.pending.map_or((None, 0, 0.0, false), |(b, s, i, c)| (Some(b), s, i, c));
-        text += &format!(
-            "pending = {}\npending_since = {ps}\npending_in_bar_s = {pi:.0}\npending_clean = {pc}\n",
-            opt(pb)
-        );
+        text += &format!("pending = {}\npending_since = {ps}\npending_in_bar_s = {pi:.0}\npending_clean = {pc}\n", opt(pb));
         text += &format!(
             "off_since = {}\noff_spare = {}\noff_spare_full = {}\nspare = {}\nspare_full_since = {}\n",
             self.off_since,
@@ -259,11 +253,8 @@ impl State {
                     let measured = at;
                     let o = old as usize;
                     if (MIN_BAR_S..=MAX_BAR_S).contains(&measured) {
-                        self.bar_s[o] = if self.learned[o] == 0 {
-                            measured
-                        } else {
-                            self.bar_s[o] * (1.0 - LEARN_RATE) + measured * LEARN_RATE
-                        };
+                        self.bar_s[o] =
+                            if self.learned[o] == 0 { measured } else { self.bar_s[o] * (1.0 - LEARN_RATE) + measured * LEARN_RATE };
                         self.learned[o] += 1;
                     }
                 }
@@ -305,7 +296,7 @@ impl State {
 /// as in HeadsetControl): 41 AA -> 4 online / 2 offline, 40 AA -> headset 0..4 bars,
 /// 42 AA -> spare battery in the base station 0..4 bars. None when the base station is unplugged.
 fn read_base() -> Option<(bool, Option<u8>, Option<u8>)> {
-    let dev = crate::hid::Device::open(0x1038, 0x1290, 0).ok()?;
+    let dev = crate::hid::open_base().ok()?;
     // Lock per question, not for all three, so the screen's Clawd never waits long (this runs every second).
     let ask = |cmd| {
         let v = {
@@ -321,28 +312,58 @@ fn read_base() -> Option<(bool, Option<u8>, Option<u8>)> {
     Some((online, headset, spare))
 }
 
-/// One poll: reads the base station, updates the learned state, and returns JSON for the page:
-/// {"online","bars","pct","learning","spare"} or null when the base station is unplugged.
-pub fn poll_json() -> String {
-    let Some((online, bars, spare)) = read_base() else { return "null".into() };
+/// What one poll found.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Reading {
+    /// False when the base station is unplugged (then nothing else is known).
+    pub base_found: bool,
+    /// The headset is on.
+    pub online: bool,
+    /// Headset bars (0..4) as the base station shows them.
+    pub bars: Option<u8>,
+    /// The learned estimate in percent (None when the headset is off).
+    pub pct: Option<u8>,
+    /// True until at least one bar has been timed: the percent is a rough guess (shown with ~).
+    pub learning: bool,
+    /// Bars of the spare battery in the base station.
+    pub spare: Option<u8>,
+}
+
+impl Reading {
+    pub const NO_BASE: Reading = Reading { base_found: false, online: false, bars: None, pct: None, learning: false, spare: None };
+
+    /// JSON for the page's setBattery(): {"online","bars","pct","learning","spare"}, or null when the
+    /// base station is unplugged.
+    pub fn to_json(self) -> String {
+        if !self.base_found {
+            return "null".into();
+        }
+        let opt = |v: Option<u8>| v.map_or("null".to_string(), |b| b.to_string());
+        format!(
+            r#"{{"online":{},"bars":{},"pct":{},"learning":{},"spare":{}}}"#,
+            self.online,
+            opt(self.bars),
+            opt(self.pct),
+            self.learning,
+            opt(self.spare)
+        )
+    }
+}
+
+/// One poll: reads the base station and updates the learned state.
+pub fn poll() -> Reading {
+    let Some((online, bars, spare)) = read_base() else { return Reading::NO_BASE };
     let mut s = State::load();
     s.update(if online { bars } else { None }, spare, now());
     s.save();
-    let opt = |v: Option<u8>| v.map_or("null".to_string(), |b| b.to_string());
-    format!(
-        r#"{{"online":{online},"bars":{},"pct":{},"learning":{},"spare":{}}}"#,
-        opt(bars),
-        opt(s.percent(online)),
-        !s.trained(),
-        opt(spare)
-    )
+    Reading { base_found: true, online, bars, pct: s.percent(online), learning: !s.trained(), spare }
 }
 
-/// `arctis.exe --track`: no window; polls every 20 s so the battery is timed even when the
-/// window is closed. Uses ~1 MB of memory and almost no CPU.
+/// `--track`: no window; polls every 20 s so the battery is timed even when the window is closed.
+/// Uses ~1 MB of memory and almost no CPU.
 pub fn track_forever() -> ! {
     loop {
-        let _ = poll_json();
+        poll();
         std::thread::sleep(std::time::Duration::from_secs(20));
     }
 }
@@ -461,6 +482,13 @@ mod tests {
         s.update(Some(2), Some(4), t);
         assert!((s.in_bar_s - before).abs() < 1.0);
         assert!(!s.clean);
+    }
+
+    #[test]
+    fn reading_json_is_what_the_page_reads() {
+        assert_eq!(Reading::NO_BASE.to_json(), "null");
+        let r = Reading { base_found: true, online: true, bars: Some(3), pct: Some(66), learning: true, spare: None };
+        assert_eq!(r.to_json(), r#"{"online":true,"bars":3,"pct":66,"learning":true,"spare":null}"#);
     }
 
     #[test]

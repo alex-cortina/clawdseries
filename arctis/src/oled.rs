@@ -10,6 +10,7 @@
 //! and the speaker / volume bar into the whole bottom band. Lit pixels show burn-in; dark ones do not.
 //! So the design keeps those zones dark (see `assert_safe`), and shifts everything by 1 px every 2 minutes.
 
+use crate::battery::Reading;
 use crate::hid;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -19,10 +20,8 @@ const W: usize = 128;
 const H: usize = 48;
 const FPS: u64 = 12;
 
-/// Test: Clawd may walk over the burned "PC" spot (to see how the burn-in looks). false = keep it dark.
-const WALK_OVER_PC: bool = false;
-/// The farthest right Clawd walks (screen x of his sprite column 0): over the "PC" spot to the panel, or before it.
-const WALK_MAX: i32 = if WALK_OVER_PC { 54 } else { 26 };
+/// The farthest right Clawd walks (screen x of his sprite column 0), so he stays clear of the "PC" burn.
+const WALK_MAX: i32 = 26;
 
 /// Burned-in zones (x0, y0, x1, y1, inclusive), with a 2 px margin: never light these.
 const BURNED: [(i32, i32, i32, i32); 2] = [
@@ -30,54 +29,56 @@ const BURNED: [(i32, i32, i32, i32); 2] = [
     (0, 26, 127, 47), // speaker, volume waves, volume bar
 ];
 
+/// Screen commands (Output reports), see the top of this file.
+const TAKE_SCREEN: [u8; 3] = [0xD0, 0x01, 0x0F];
+const SET_OFFSET: [u8; 3] = [0xD1, 0x00, 0x10];
+const GIVE_BACK: [u8; 3] = [0xD0, 0x00, 0x00];
+
 // ---------- shared state ----------
 
-#[derive(Clone, Default)]
-struct Info {
-    online: bool,
-    pct: Option<u32>,
-    learning: bool,
-    base_found: bool,
-}
-static INFO: Mutex<Info> = Mutex::new(Info { online: false, pct: None, learning: false, base_found: false });
+/// The latest battery reading (for the panel and for sleeping when the headset is off).
+static INFO: Mutex<Reading> = Mutex::new(Reading::NO_BASE);
 static ENABLED: AtomicBool = AtomicBool::new(true);
 static RUNNING: AtomicBool = AtomicBool::new(false);
+/// Receives each frame's pose (JSON).
+type PoseSink = Box<dyn Fn(String) + Send>;
 /// The app window copies this Clawd: each frame's pose goes to SINK while the window is open.
-static SINK: Mutex<Option<Box<dyn Fn(String) + Send>>> = Mutex::new(None);
+static SINK: Mutex<Option<PoseSink>> = Mutex::new(None);
 static VIEW_OPEN: AtomicBool = AtomicBool::new(false);
 /// Actions the app asked for (a click on Clawd, a setting change), in order.
 static REQUEST: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
+/// Where each frame's pose goes (as JSON), for the app window's Clawd to copy.
 pub fn set_sink(f: impl Fn(String) + Send + 'static) {
     *SINK.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(f));
 }
+
+/// The app window is open (poses go to the sink only then).
 pub fn set_view_open(on: bool) {
     VIEW_OPEN.store(on, Ordering::Relaxed);
 }
+
 /// "hop,wave" from the app: play these in order (ignored while he sleeps).
 pub fn request(names: &str) {
     let mut r = REQUEST.lock().unwrap_or_else(|e| e.into_inner());
     *r = names.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
 }
 
-/// From the battery JSON the window also gets: {"online":..,"pct":..,"learning":..} or null.
-pub fn set_battery(json: &str) {
-    let field = |k: &str| json.split(&format!("\"{k}\":")).nth(1).and_then(|r| r.split([',', '}']).next()).map(str::trim);
-    let mut i = INFO.lock().unwrap_or_else(|e| e.into_inner());
-    i.base_found = json != "null";
-    i.online = field("online") == Some("true");
-    i.pct = field("pct").and_then(|v| v.parse::<f64>().ok()).map(|v| v.round() as u32);
-    i.learning = field("learning") == Some("true");
+pub fn set_battery(reading: Reading) {
+    *INFO.lock().unwrap_or_else(|e| e.into_inner()) = reading;
 }
 
-fn state_path() -> std::path::PathBuf {
-    std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("arctis-oled.txt"))).unwrap_or_else(|| "arctis-oled.txt".into())
+/// The tray menu's "Clawd on base station screen" switch, saved as "on" / "off".
+fn switch_file() -> std::path::PathBuf {
+    crate::data_file("arctis-oled.txt")
 }
+
 pub fn enabled() -> bool {
-    std::fs::read_to_string(state_path()).map_or(true, |s| s.trim() != "off")
+    std::fs::read_to_string(switch_file()).map_or(true, |s| s.trim() != "off")
 }
+
 pub fn set_enabled(on: bool) {
-    let _ = std::fs::write(state_path(), if on { "on" } else { "off" });
+    let _ = std::fs::write(switch_file(), if on { "on" } else { "off" });
     ENABLED.store(on, Ordering::Relaxed);
 }
 
@@ -95,8 +96,8 @@ pub fn stop() {
     ENABLED.store(false, Ordering::Relaxed);
     std::thread::sleep(Duration::from_millis(250)); // let the thread see it and release
     let _io = hid::lock();
-    if let Ok(dev) = hid::Device::open(0x1038, 0x1290, 0) {
-        let _ = dev.command(&[0xD0, 0x00, 0x00]);
+    if let Ok(dev) = hid::open_base() {
+        let _ = dev.command(&GIVE_BACK);
     }
 }
 
@@ -142,10 +143,7 @@ impl Canvas {
     }
     /// Keeps burned-in zones dark, whatever was drawn.
     fn assert_safe(&mut self) {
-        for (i, (x0, y0, x1, y1)) in BURNED.into_iter().enumerate() {
-            if i == 0 && WALK_OVER_PC {
-                continue;
-            }
+        for (x0, y0, x1, y1) in BURNED {
             for y in y0..=y1 {
                 for x in x0..=x1 {
                     self.px[y as usize][x as usize] = false;
@@ -168,6 +166,7 @@ impl Canvas {
 }
 
 /// 5 x 7 font. Each row: 5 bits, the left pixel is 0x10.
+#[rustfmt::skip]
 fn glyph(c: char) -> [u8; 7] {
     match c.to_ascii_uppercase() {
         'A' => [14, 17, 17, 31, 17, 17, 17], 'B' => [30, 17, 17, 30, 17, 17, 30], 'C' => [14, 17, 16, 16, 16, 17, 14],
@@ -192,7 +191,9 @@ fn glyph(c: char) -> [u8; 7] {
 // ---------- Clawd ----------
 // Sprites on claude.dev's half-cell grid (1 px each here): 25 x 21, body top = row 5, body = columns 4-19.
 // The 6 wave frames are claude.dev's clawd-waving, pixel for pixel (O = lit).
+// The same frames are in ui.html (WAVE_SPRITES): keep both copies the same.
 
+#[rustfmt::skip]
 const WAVE: [&str; 6] = [
     "XXXXXXXXXXXXXXXXXXXXXXXXX|XXXXXXXXXXXXXXXXXXXXXXXXX|XXXXXXXXXXXXXXXXXXXXXXXXX|XXXXXXXXXXXXXXXXXXXXXXXXX|XXXXXXXXXXXXXXXXXXXXXXXXX|XXXXXXXXXXXXXXXXXXXXXXXXX|XXXXXXXXXXXXXXXXXXXXXXXXX|XXXXOOOOOOOOOOOOOOOOXXXXX|XXXXOOOOOOOOOOOOOOOOXXXXX|XXXXOOOOOOOOOOOOOOOOXXXXX|XXXXOOOOOOOOOOOOOOOOXXXXX|XXXXOOOOOOOOOOOOOOOOXXXXX|XXXXOOXXOOOOOOOOXXOOXXXXX|OOOOOOXXOOOOOOOOXXOOOOOOX|OOOOOOOOOOOOOOOOOOOOOOOOX|OOOOOOOOOOOOOOOOOOOOOOOOX|OOOOOOOOOOOOOOOOOOOOOOOOX|XXXXOOOOOOOOOOOOOOOOXXXXX|XXXXOOOOOOOOOOOOOOOOXXXXX|XXXXOOXXOOXXXXOOXXOOXXXXX|XXXXOOXXOOXXXXOOXXOOXXXXX",
     "XXXXXXXXXXXXXXXXXXOOOOXXX|XXXXXXXXXXXXXXXXXXOOOOOXX|XXXXXXXXXXXXXXXXXXOOOOOXX|XXXXXXXXXXXXOOOOOOOOOOOXX|XXXXXXOOOOOOOOOOOOOOOOOOX|XXXXOOOOOOOOOOOOXXOOOOOOX|XXXXOOXXOOOOOOOOXXOOOOOOX|XXXXOOXXOOOOOOOOOOOOOOOOX|XXXXOOOOOOOOOOOOOOOOXXXXX|XXXXOOOOOOOOOOOOOOOOXXXXX|OOOOOOOOOOOOOOOOOOOOXXXXX|OOOOOOOOOOOOOOOOOOOOXXXXX|OOOOOOOOOOOOOOOOOOOOXXXXX|OOOOOOOOOOOOOOOOOOOOXXXXX|XXXXOOOOOOOOOOOOOOOOXXXXX|XXXXOOOOOOOOOOOOXXOOXXXXX|XXXXOOXXOOOOXXOOXXOOXXXXX|XXXXOOXXOOXXXXOOXXOOXXXXX|XXXXOOXXOOXXXXOOXXOOXXXXX|XXXXOOXXOOXXXXOOXXOOXXXXX|XXXXOOXXOOXXXXOOXXOOXXXXX",
@@ -294,7 +295,7 @@ fn hold(list: &mut Vec<Pose>, p: Pose, n: usize) {
     }
 }
 
-/// The app's ACTIONS, frame for frame.
+/// The app's ACTIONS (ui.html), frame for frame: keep both copies the same.
 fn action(name: &str) -> Vec<Pose> {
     let d = Pose::default();
     let happy = Pose { eyes: Mood::Happy, ..d };
@@ -328,7 +329,9 @@ fn action(name: &str) -> Vec<Pose> {
             }
         }
         "look" => {
-            for ((x, y), n) in [((1, 0), 3), ((1, -1), 3), ((0, -1), 3), ((-1, -1), 3), ((-1, 0), 4), ((-1, 1), 3), ((0, 1), 3), ((1, 0), 4), ((0, 0), 3)] {
+            for ((x, y), n) in
+                [((1, 0), 3), ((1, -1), 3), ((0, -1), 3), ((-1, -1), 3), ((-1, 0), 4), ((-1, 1), 3), ((0, 1), 3), ((1, 0), 4), ((0, 0), 3)]
+            {
                 hold(&mut l, Pose { look: Some((x, y)), ..d }, n);
             }
         }
@@ -402,7 +405,6 @@ fn draw_particle(c: &mut Canvas, q: &Particle, frame: u64) {
     let k = ((frame - q.born) as f64 / q.life as f64 * 8.0).round() / 8.0;
     let (x, y) = (q.x + (q.dx as f64 * k).round() as i32, q.y - (q.rise as f64 * k).round() as i32);
     let rows: &[u8] = if q.z { &[7, 1, 2, 4, 7] } else { &[3, 2, 2, 6, 6] }; // z / ♪, 3 wide
-    let rows = if q.z { &rows[..] } else { rows };
     for (r, bits) in rows.iter().enumerate() {
         for k in 0..3 {
             if bits & (4 >> k) != 0 {
@@ -413,6 +415,7 @@ fn draw_particle(c: &mut Canvas, q: &Particle, frame: u64) {
 }
 
 /// 3 x 5 small font, for "clawdseries". Each row: 3 bits, left pixel = 4.
+#[rustfmt::skip]
 fn small(c: char) -> [u8; 5] {
     match c.to_ascii_lowercase() {
         'a' => [2, 5, 7, 5, 5], 'c' => [3, 4, 4, 4, 3], 'd' => [6, 5, 5, 5, 6], 'e' => [7, 4, 6, 4, 7],
@@ -436,7 +439,7 @@ fn small_text(c: &mut Canvas, x: i32, y: i32, s: &str) {
 
 /// Right side: small "clawdseries", then a tall battery with the percent beside it.
 /// The panel is x 82-126, y 0-24: clear of the "PC" burn (x <= 79) and the bottom burn (y >= 26).
-fn draw_panel(c: &mut Canvas, _profile: &str, info: &Info) {
+fn draw_panel(c: &mut Canvas, info: &Reading) {
     const X: i32 = 82;
     small_text(c, X, 1, "clawdseries");
 
@@ -463,10 +466,12 @@ fn draw_panel(c: &mut Canvas, _profile: &str, info: &Info) {
     };
     c.text(bx + bw + 3, by + 3, &label);
 }
-/// Writes a few frames as text (# = lit, . = dark, : = burned zone, ! = lit in a burned zone)
-/// to check the design without hardware. Drawn with the worst anti-burn shift (1, 1).
+
+/// `--oled-preview`: writes every frame of every action as text to arctis-oled-preview.txt
+/// (# = lit, . = dark, : = burned zone, ! = lit in a burned zone), to check the design without
+/// hardware. Drawn with the worst anti-burn shift (1, 1). The first line counts burned pixels lit.
 pub fn preview() {
-    let info = Info { online: true, pct: Some(46), learning: true, base_found: true };
+    let info = Reading { base_found: true, online: true, bars: Some(2), pct: Some(46), learning: true, spare: None };
     let mut out = String::new();
     let mut bad = 0;
     let shots: Vec<(String, i32, Pose, Mood)> = {
@@ -495,7 +500,7 @@ pub fn preview() {
             let q = spawn(p.note == 0, p.note.max(0) > 0 || p.note == 0, *wx, 0, 4);
             draw_particle(&mut c, &q, 0);
         }
-        draw_panel(&mut c, "clawd", &info);
+        draw_panel(&mut c, &info);
         let before = c.px;
         c.assert_safe();
         let mut pic = String::new();
@@ -503,32 +508,38 @@ pub fn preview() {
         for y in 0..H {
             for x in 0..W {
                 let burned = BURNED.iter().any(|&(x0, y0, x1, y1)| (x0..=x1).contains(&(x as i32)) && (y0..=y1).contains(&(y as i32)));
-                let ch = if before[y][x] && burned { '!' } else if c.px[y][x] { '#' } else if burned { ':' } else { '.' };
+                let ch = if before[y][x] && burned {
+                    '!'
+                } else if c.px[y][x] {
+                    '#'
+                } else if burned {
+                    ':'
+                } else {
+                    '.'
+                };
                 n += (ch == '!') as i32;
                 pic.push(ch);
             }
             pic.push('\n');
         }
         bad += n;
-        if n > 0 || name.ends_with(&format!(" x{CX}")) && (name.starts_with("idle") || name.starts_with("hop 5") || name.starts_with("dance 0") || name.starts_with("sleep")) {
+        if n > 0
+            || name.ends_with(&format!(" x{CX}"))
+                && (name.starts_with("idle") || name.starts_with("hop 5") || name.starts_with("dance 0") || name.starts_with("sleep"))
+        {
             out += &format!("--- {name} (lit in burned: {n}) ---\n{pic}");
         }
     }
     out = format!("frames: {}  lit in burned, all frames: {bad}\n{out}", shots.len());
-    let path = state_path().with_file_name("arctis-oled-preview.txt");
-    let _ = std::fs::write(path, out);
+    let _ = std::fs::write(crate::data_file("arctis-oled-preview.txt"), out);
 }
 
 // ---------- animation loop ----------
 
-/// The active profile id and the whole profiles file (a change in it means a setting changed).
-fn profiles() -> (String, String) {
-    let text = std::fs::read_to_string(
-        std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("arctis-profiles.json"))).unwrap_or_default(),
-    )
-    .unwrap_or_default();
-    let id = text.split("\"active\":\"").nth(1).and_then(|r| r.split('"').next()).unwrap_or("clawd").to_string();
-    (id, text)
+/// The id of the selected preset tab (from the profiles file the page writes).
+fn active_profile() -> String {
+    let text = std::fs::read_to_string(crate::data_file("arctis-profiles.json")).unwrap_or_default();
+    text.split("\"active\":\"").nth(1).and_then(|r| r.split('"').next()).unwrap_or("clawd").to_string()
 }
 
 struct Rng(u64);
@@ -544,7 +555,11 @@ impl Rng {
 /// A note (from an ear cup) or a "z" (from the headset), kept inside the free area left of x 51.
 fn spawn(z: bool, right: bool, wx: i32, born: u64, dx_extra: i32) -> Particle {
     let (mut x, dx, y, rise, life) = if z {
-        if wx <= WALK_MAX - 3 { (wx + 21, 4, CY + 1, 9, 24) } else { (wx + 1, -4, CY + 1, 9, 24) }
+        if wx <= WALK_MAX - 3 {
+            (wx + 21, 4, CY + 1, 9, 24)
+        } else {
+            (wx + 1, -4, CY + 1, 9, 24)
+        }
     } else if right {
         (wx + 23, 3 + dx_extra % 3, CY + 3, 12, 17)
     } else {
@@ -574,7 +589,7 @@ fn run() {
     let mut wx: i32 = CX;
     let mut target: i32 = CX;
     let mut steps: u32 = 0;
-    let (mut profile, _) = profiles();
+    let mut profile = active_profile();
     let mut queue: Vec<String> = Vec::new();
     let mut last_request = Instant::now() - Duration::from_secs(60);
     let mut last_msg = String::new();
@@ -594,15 +609,15 @@ fn run() {
         if !enabled && owned {
             let _io = hid::lock();
             if let Some(d) = &dev {
-                let _ = d.command(&[0xD0, 0x00, 0x00]);
+                let _ = d.command(&GIVE_BACK);
             }
             owned = false;
             last_sent.clear();
         }
 
         // Every 2 s: a new profile -> wave (unless the app already asked for its own move).
-        if frame % (FPS * 2) == 0 {
-            let (p, _) = profiles();
+        if frame.is_multiple_of(FPS * 2) {
+            let p = active_profile();
             if p != profile && last_request.elapsed() > Duration::from_secs(3) && !was_asleep {
                 act = Some((action("wave"), frame));
                 target = wx;
@@ -610,7 +625,7 @@ fn run() {
             profile = p;
         }
         // Every half second: is an app playing sound? Windows system sounds (dings) don't count.
-        if frame % 6 == 0 {
+        if frame.is_multiple_of(6) {
             match crate::audio::sessions() {
                 Some(apps) => {
                     if apps.iter().any(|&(pid, peak)| pid != 0 && peak > 0.0005) {
@@ -620,7 +635,7 @@ fn run() {
                 None => last_sound = Instant::now(), // can't tell: stay awake
             }
         }
-        let info = INFO.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let info = *INFO.lock().unwrap_or_else(|e| e.into_inner());
         let asleep = !info.online || last_sound.elapsed() >= Duration::from_secs(10);
         if asleep && !was_asleep {
             act = None;
@@ -657,28 +672,30 @@ fn run() {
                 particles.push(spawn(true, true, wx, frame, 0));
             }
         } else if let Some((list, f0)) = &act {
-            let i = frame.saturating_sub(*f0) as usize;
-            if frame < *f0 {
-            } else if i >= list.len() {
-                act = None;
-                if !queue.is_empty() {
-                    act = Some((action(&queue.remove(0)), frame));
-                }
-                next_at = frame + 42 + rng.below(54); // 3.5-8 s, as in the app
-            } else {
-                p = list[i];
-                if p.note != 0 {
-                    particles.push(spawn(false, p.note > 0, wx, frame, rng.below(3) as i32));
-                    note_now = p.note;
+            // An action may be set to begin a few frames later (the hello wave); until then, stand still.
+            if frame >= *f0 {
+                let i = (frame - *f0) as usize;
+                if i >= list.len() {
+                    act = None;
+                    if !queue.is_empty() {
+                        act = Some((action(&queue.remove(0)), frame));
+                    }
+                    next_at = frame + 42 + rng.below(54); // 3.5-8 s, as in the app
+                } else {
+                    p = list[i];
+                    if p.note != 0 {
+                        particles.push(spawn(false, p.note > 0, wx, frame, rng.below(3) as i32));
+                        note_now = p.note;
+                    }
                 }
             }
         } else if wx != target {
             // Walking: one pixel every other frame, legs in turn, eyes ahead.
-            if frame % 2 == 0 {
+            if frame.is_multiple_of(2) {
                 wx += (target - wx).signum();
                 steps += 1;
             }
-            p.legs = if (steps / 2) % 2 == 0 { [1, 0, 1, 0] } else { [0, 1, 0, 1] };
+            p.legs = if (steps / 2).is_multiple_of(2) { [1, 0, 1, 0] } else { [0, 1, 0, 1] };
             look = ((target - wx).signum(), 0);
             if wx == target {
                 p.legs = [0; 4];
@@ -741,10 +758,21 @@ fn run() {
             let w = ((wx - 13) as f64 * 6.0 / 13.0).round() as i32;
             let msg = format!(
                 r#"{{"x":{},"y":{},"c":{},"al":{},"ar":{},"l":[{},{},{},{}],"e":"{e}","k":[{},{}],"s":{},"h":{},"w":{w},"z":{asleep}"#,
-                p.x, p.y, p.crouch, p.al, p.ar, p.legs[0], p.legs[1], p.legs[2], p.legs[3], look.0, look.1,
-                p.sprite.map_or(-1, |k| k as i32), p.hs
+                p.x,
+                p.y,
+                p.crouch,
+                p.al,
+                p.ar,
+                p.legs[0],
+                p.legs[1],
+                p.legs[2],
+                p.legs[3],
+                look.0,
+                look.1,
+                p.sprite.map_or(-1, |k| k as i32),
+                p.hs
             );
-            if msg != last_msg || frame % 6 == 0 || note_now != 0 {
+            if msg != last_msg || frame.is_multiple_of(6) || note_now != 0 {
                 if let Some(f) = SINK.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
                     f(format!(r#"{msg},"n":{note_now}}}"#));
                 }
@@ -765,7 +793,7 @@ fn run() {
         for q in &particles {
             draw_particle(&mut c, q, frame);
         }
-        draw_panel(&mut c, &profile, &info);
+        draw_panel(&mut c, &info);
         c.assert_safe();
 
         // --- send ---
@@ -774,18 +802,18 @@ fn run() {
         if enabled && (report != last_sent || retake) {
             let _io = hid::lock();
             if dev.is_none() {
-                dev = hid::Device::open(0x1038, 0x1290, 0).ok();
+                dev = hid::open_base().ok();
             }
             let ok = match &dev {
                 Some(d) => {
                     let mut ok = true;
                     if retake || !owned {
-                        ok &= d.command(&[0xD0, 0x01, 0x0F]).is_ok();
+                        ok &= d.command(&TAKE_SCREEN).is_ok();
                         std::thread::sleep(Duration::from_millis(40));
                         last_take = Instant::now();
                         owned = true;
                     }
-                    ok &= d.command(&[0xD1, 0x00, 0x10]).is_ok();
+                    ok &= d.command(&SET_OFFSET).is_ok();
                     ok && d.feature(&report).is_ok()
                 }
                 None => false,

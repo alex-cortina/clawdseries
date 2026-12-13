@@ -1,6 +1,6 @@
-//! Puts the Clawd icon and the name "clawdseries" into the .exe itself, so Explorer, the taskbar
+//! Puts the ring logo icon and the name "clawdseries" into the .exe itself, so Explorer, the taskbar
 //! menu and pinned shortcuts show them (the window icon alone only covers the open window).
-//! Makes icon.ico from the same pixel art as the window icon (src/logo.rs), writes a .rc file,
+//! Makes clawd.ico from the same drawing as the window icon (src/logo.rs), writes a .rc file,
 //! and compiles it with the Windows SDK's rc.exe. If rc.exe is missing, the build still works,
 //! just without the file icon.
 
@@ -59,13 +59,7 @@ END
         return;
     };
     let res = out.join("app.res");
-    let ok = std::process::Command::new(rc_exe)
-        .args(["/nologo", "/fo"])
-        .arg(&res)
-        .arg(&rc)
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
+    let ok = std::process::Command::new(rc_exe).args(["/nologo", "/fo"]).arg(&res).arg(&rc).status().map(|s| s.success()).unwrap_or(false);
     if ok {
         // MSVC's link.exe takes a compiled .res file directly.
         println!("cargo:rustc-link-arg-bins={}", res.display());
@@ -122,6 +116,6 @@ fn bmp_entry(size: usize) -> Vec<u8> {
             v.extend_from_slice(&[rgba[i + 2], rgba[i + 1], rgba[i], rgba[i + 3]]);
         }
     }
-    v.extend(std::iter::repeat(0u8).take(mask_row * size));
+    v.extend(std::iter::repeat_n(0u8, mask_row * size));
     v
 }

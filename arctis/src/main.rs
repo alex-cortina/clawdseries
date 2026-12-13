@@ -1,12 +1,16 @@
-//! arctis: a tiny settings app for the SteelSeries Arctis Pro Wireless base station. No GG needed.
+//! clawdseries: a small tray app for the SteelSeries Arctis Pro Wireless base station. No GG needed.
+//! Cargo builds it as `arctis.exe`; it is installed as `clawdseries.exe`.
 //!
-//!   arctis.exe           opens the settings window (and the tray icon); a second launch just shows it
-//!   arctis.exe --tray    starts hidden in the tray (used by "Start with Windows")
-//!   arctis.exe --quit    asks the running copy to quit cleanly (gives the base station screen back)
-//!   arctis.exe --enable-startup / --disable-startup   turns "Start with Windows" on or off, then exits
-//!   arctis.exe --apply   sends the saved settings with no window, then exits (for startup)
-//!   arctis.exe --factory saves GG's factory defaults as your settings and sends them, then exits
-//!   arctis.exe --track   no window; times the headset battery in the background (one copy at most)
+//!   clawdseries.exe                    opens the settings window and the tray icon; a second launch shows the window
+//!   clawdseries.exe --tray             starts hidden in the tray (used by "Start with Windows")
+//!   clawdseries.exe --quit             asks the running copy to quit cleanly (gives the base station screen back)
+//!   clawdseries.exe --enable-startup   turns "Start with Windows" on, then exits
+//!   clawdseries.exe --disable-startup  turns "Start with Windows" off, then exits
+//!   clawdseries.exe --apply            sends the saved settings with no window, then exits
+//!   clawdseries.exe --factory          saves GG's factory defaults as your settings and sends them, then exits
+//!   clawdseries.exe --track            no window; times the headset battery in the background (one copy at most)
+//!   clawdseries.exe --sound-check      test: writes the PC's sound level for 10 s to arctis-sound.txt
+//!   clawdseries.exe --oled-preview     test: draws the base station screen frames to arctis-oled-preview.txt
 //!
 //! Protocol sources: Sapd/HeadsetControl and loteran/Arctis-Sound-Manager.
 //! Every command is an HID Output report on interface 0 of USB 1038:1290:
@@ -22,75 +26,87 @@ mod oled;
 mod settings;
 mod startup;
 mod ui;
+mod win;
 
-#[link(name = "kernel32")]
-extern "system" {
-    fn CreateMutexW(sa: *const std::ffi::c_void, owner: i32, name: *const u16) -> *mut std::ffi::c_void;
-    fn GetLastError() -> u32;
-}
+use std::path::PathBuf;
+use std::process::exit;
 
+/// Named mutexes: one window app at most, and one battery tracker at most.
+const APP_MUTEX: &str = "clawdseries-app";
+const TRACKER_MUTEX: &str = "clawdseries-battery-tracker";
 
-/// Takes a named mutex; false when another copy already holds it.
-fn first_copy(name: &str) -> bool {
-    let name: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
-    let m = unsafe { CreateMutexW(std::ptr::null(), 1, name.as_ptr()) };
-    !m.is_null() && unsafe { GetLastError() } != 183 // ERROR_ALREADY_EXISTS
+/// A data file next to the .exe. The app keeps these:
+///   arctis-settings.txt   the settings (settings.rs)
+///   arctis-profiles.json  the preset tabs (written by the page, ui.html)
+///   arctis-battery.txt    the learned battery timing (battery.rs)
+///   arctis-oled.txt       "on" / "off": Clawd on the base station screen (oled.rs)
+pub fn data_file(name: &str) -> PathBuf {
+    std::env::current_exe().ok().and_then(|exe| exe.parent().map(|dir| dir.join(name))).unwrap_or_else(|| PathBuf::from(name))
 }
 
 fn main() {
-    if std::env::args().any(|a| a == "--sound-check") {
-        // Writes the default output's peak level 4 times a second for 10 s (arctis-sound.txt next to the .exe).
-        let mut out = String::new();
-        let m = audio::Meter::open();
-        out += &format!("meter opened: {}\n", m.is_some());
-        for i in 0..40 {
-            out += &format!("{:>5.2} s  peak {:?}\n", i as f64 / 4.0, m.as_ref().and_then(|m| m.peak()));
-            std::thread::sleep(std::time::Duration::from_millis(250));
-        }
-        for (pid, peak) in audio::sessions().unwrap_or_default() {
-            out += &format!("app pid {pid}  peak {peak}\n");
-        }
-        let path = std::env::current_exe().unwrap().with_file_name("arctis-sound.txt");
-        let _ = std::fs::write(path, out);
-        return;
-    }    if std::env::args().any(|a| a == "--oled-preview") {
-        oled::preview(); // writes arctis-oled-preview.txt next to the .exe (for checking the design)
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let has = |flag: &str| args.iter().any(|a| a == flag);
+
+    if has("--sound-check") {
+        sound_check();
         return;
     }
-    for (flag, on) in [("--enable-startup", true), ("--disable-startup", false)] {
-        if std::env::args().any(|a| a == flag) {
-            std::process::exit(if startup::set(on) { 0 } else { 1 });
-        }
+    if has("--oled-preview") {
+        oled::preview();
+        return;
     }
-    if std::env::args().any(|a| a == "--track") {
-        // One tracker at most; the tray app counts as one too.
-        if !first_copy("clawdseries-battery-tracker") {
-            return;
-        }
-        battery::track_forever();
+    if has("--enable-startup") {
+        exit(if startup::set(true) { 0 } else { 1 });
     }
-    if std::env::args().any(|a| a == "--apply") {
+    if has("--disable-startup") {
+        exit(if startup::set(false) { 0 } else { 1 });
+    }
+    if has("--track") {
+        // One tracker at most; the window app counts as one too.
+        if win::first_copy(TRACKER_MUTEX) {
+            battery::track_forever();
+        }
+        return;
+    }
+    if has("--apply") {
         let ok = settings::Settings::load().apply().is_ok();
-        std::process::exit(if ok { 0 } else { 1 });
+        exit(if ok { 0 } else { 1 });
     }
-    if std::env::args().any(|a| a == "--factory") {
-        // Saves GG's factory defaults as your settings and sends them to the base station.
+    if has("--factory") {
         let s = settings::Settings::default();
         let ok = s.save().is_ok() && s.apply().is_ok();
-        std::process::exit(if ok { 0 } else { 1 });
+        exit(if ok { 0 } else { 1 });
     }
-    if std::env::args().any(|a| a == "--quit") {
+    if has("--quit") {
         ui::signal_quit();
         return;
     }
+
+    let start_hidden = has("--tray");
     // One app at most. A second launch shows the running copy's window and quits.
-    if !first_copy("clawdseries-app") {
-        if !std::env::args().any(|a| a == "--tray") {
-            ui::signal_show(); // the running copy opens its window
+    if !win::first_copy(APP_MUTEX) {
+        if !start_hidden {
+            ui::signal_show();
         }
         return;
     }
     // The app polls the battery itself, so it also holds the tracker slot.
-    first_copy("clawdseries-battery-tracker");
-    ui::run(std::env::args().any(|a| a == "--tray"));
+    win::first_copy(TRACKER_MUTEX);
+    ui::run(start_hidden);
+}
+
+/// `--sound-check`: writes the default output's peak level 4 times a second for 10 s,
+/// then the level of every app playing sound.
+fn sound_check() {
+    let meter = audio::Meter::open();
+    let mut out = format!("meter opened: {}\n", meter.is_some());
+    for i in 0..40 {
+        out += &format!("{:>5.2} s  peak {:?}\n", i as f64 / 4.0, meter.as_ref().and_then(|m| m.peak()));
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    for (pid, peak) in audio::sessions().unwrap_or_default() {
+        out += &format!("app pid {pid}  peak {peak}\n");
+    }
+    let _ = std::fs::write(data_file("arctis-sound.txt"), out);
 }
