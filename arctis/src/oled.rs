@@ -23,10 +23,11 @@ const FPS: u64 = 12;
 /// The farthest right Clawd walks (screen x of his sprite column 0), so he stays clear of the "PC" burn.
 const WALK_MAX: i32 = 26;
 
-/// Burned-in zones (x0, y0, x1, y1, inclusive), with a 2 px margin: never light these.
+/// Burned-in zones (x0, y0, x1, y1, inclusive): never light these. The bottom band starts 2 rows into the burn,
+/// so Clawd can stand low enough to look right (his feet touch the burn's top edge).
 const BURNED: [(i32, i32, i32, i32); 2] = [
     (52, 5, 79, 23),  // "PC" (seen at x 54-77, y 7-21)
-    (0, 26, 127, 47), // speaker, volume waves, volume bar
+    (0, 30, 127, 47), // speaker, volume waves, volume bar (seen from y 28)
 ];
 
 /// Screen commands (Output reports), see the top of this file.
@@ -209,7 +210,9 @@ const LIFT: i32 = 3;
 
 /// Where Clawd's sprite row 0 / column 0 land on the screen.
 const CX: i32 = 10;
-const CY: i32 = 4;
+const CY: i32 = 9;
+/// The highest row a note or "z" floats up to. The screen's frame hides the top rows a little.
+const TOP: i32 = 4;
 
 fn draw_headset(c: &mut Canvas, dx: i32, dy: i32) {
     // Band over the head, then down to the ear cups beside it (sprite coordinates). dx, dy: moved by.
@@ -307,7 +310,7 @@ fn action(name: &str) -> Vec<Pose> {
             }
         }
         "hop" => {
-            // Top at -6 (the app uses -7): the headset band (row CY + 2) must stay on screen, at row 0 or lower.
+            // Top at -6 (the app uses -7), so the headset band (row CY + 2) stays on screen with every anti-burn shift.
             hold(&mut l, Pose { crouch: 1, ..d }, 2);
             hold(&mut l, Pose { y: -3, al: 1, ar: 1, ..d }, 1);
             hold(&mut l, Pose { y: -5, al: 2, ar: 2, legs: [1; 4], ..d }, 2);
@@ -405,7 +408,7 @@ struct Particle {
 fn draw_particle(c: &mut Canvas, q: &Particle, frame: u64) {
     let k = ((frame - q.born) as f64 / q.life as f64 * 8.0).round() / 8.0;
     let (x, y) = (q.x + (q.dx as f64 * k).round() as i32, q.y - (q.rise as f64 * k).round() as i32);
-    let rows: &[u8] = if q.z { &[7, 1, 2, 4, 7] } else { &[3, 2, 2, 6, 6] }; // z / ♪, 3 wide
+    let rows: &[u8] = if q.z { &[7, 1, 2, 4, 7] } else { &[3, 2, 2, 6, 6] }; // z / â™ª, 3 wide
     for (r, bits) in rows.iter().enumerate() {
         for k in 0..3 {
             if bits & (4 >> k) != 0 {
@@ -439,7 +442,7 @@ fn small_text(c: &mut Canvas, x: i32, y: i32, s: &str) {
 }
 
 /// Right side: small "clawdseries", then a tall battery with the percent beside it.
-/// The panel is x 82-126, y 0-24: clear of the "PC" burn (x <= 79) and the bottom burn (y >= 26).
+/// The panel is x 82-126, y 0-24: clear of the "PC" burn (x <= 79) and the bottom burn (y >= 30).
 fn draw_panel(c: &mut Canvas, info: &Reading) {
     const X: i32 = 82;
     small_text(c, X, 1, "clawdseries");
@@ -470,7 +473,8 @@ fn draw_panel(c: &mut Canvas, info: &Reading) {
 
 /// `--oled-preview`: writes every frame of every action as text to arctis-oled-preview.txt
 /// (# = lit, . = dark, : = burned zone, ! = lit in a burned zone), to check the design without
-/// hardware. Drawn with the worst anti-burn shift (1, 1). The first line counts burned pixels lit.
+/// hardware. Drawn with the lowest anti-burn shift (1, 0). The first line counts burned pixels lit,
+/// and pixels the top edge would cut off with the highest shift (oy = -1).
 pub fn preview() {
     let info = Reading { base_found: true, online: true, bars: Some(2), pct: Some(46), learning: true, spare: None };
     let mut out = String::new();
@@ -488,19 +492,31 @@ pub fn preview() {
         }
         v
     };
+    let mut cut = 0;
     for (name, wx, p, mood) in &shots {
-        let mut c = Canvas::new(1, 1);
-        let mut cl = Canvas::new(1 + wx - CX, 1);
-        draw_clawd(&mut cl, p, *mood, p.look.unwrap_or((0, 0)));
-        for y in 0..H {
-            for x in 0..W {
-                c.px[y][x] |= cl.px[y][x];
+        // Clawd, plus his note or "z" when it starts (frame 0) or ends (its last frame), shifted down by 1 (oy 0).
+        let draw = |at_end: bool, oy: i32| {
+            let mut c = Canvas::new(1, oy);
+            let mut cl = Canvas::new(1 + wx - CX, oy);
+            draw_clawd(&mut cl, p, *mood, p.look.unwrap_or((0, 0)));
+            for y in 0..H {
+                for x in 0..W {
+                    c.px[y][x] |= cl.px[y][x];
+                }
             }
+            {
+                if p.note != 0 || name.starts_with("sleep") {
+                    let q = spawn(p.note == 0, p.note.max(0) > 0 || p.note == 0, *wx, 0, 4);
+                    draw_particle(&mut c, &q, if at_end { q.life } else { 0 });
+                }
+            }
+            c
+        };
+        // Top edge: drawn 9 rows below the highest shift (oy -1), so anything in rows 0-8 would be above row 0 with the anti-burn shift oy = -1.
+        for at_end in [false, true] {
+            cut += draw(at_end, 8).px[..9].iter().flatten().filter(|&&on| on).count();
         }
-        if p.note != 0 || name.starts_with("sleep") {
-            let q = spawn(p.note == 0, p.note.max(0) > 0 || p.note == 0, *wx, 0, 4);
-            draw_particle(&mut c, &q, 0);
-        }
+        let mut c = draw(false, 0);
         draw_panel(&mut c, &info);
         let before = c.px;
         c.assert_safe();
@@ -531,7 +547,7 @@ pub fn preview() {
             out += &format!("--- {name} (lit in burned: {n}) ---\n{pic}");
         }
     }
-    out = format!("frames: {}  lit in burned, all frames: {bad}\n{out}", shots.len());
+    out = format!("frames: {}  lit in burned, all frames: {bad}  cut at the top: {cut}\n{out}", shots.len());
     let _ = std::fs::write(crate::data_file("arctis-oled-preview.txt"), out);
 }
 
@@ -554,17 +570,18 @@ impl Rng {
 }
 
 /// A note (from an ear cup) or a "z" (from the headset), kept inside the free area left of x 51.
+/// It rises to row TOP and no higher, so the top edge never cuts it.
 fn spawn(z: bool, right: bool, wx: i32, born: u64, dx_extra: i32) -> Particle {
     let (mut x, dx, y, rise, life) = if z {
         if wx <= WALK_MAX - 3 {
-            (wx + 21, 4, CY + 1, 9, 24)
+            (wx + 21, 4, CY + 1, CY + 1 - TOP, 24)
         } else {
-            (wx + 1, -4, CY + 1, 9, 24)
+            (wx + 1, -4, CY + 1, CY + 1 - TOP, 24)
         }
     } else if right {
-        (wx + 23, 3 + dx_extra % 3, CY + 3, 12, 17)
+        (wx + 23, 3 + dx_extra % 3, CY + 3, CY + 3 - TOP, 17)
     } else {
-        (wx + 1, -(3 + dx_extra % 3), CY + 3, 12, 17)
+        (wx + 1, -(3 + dx_extra % 3), CY + 3, CY + 3 - TOP, 17)
     };
     x = x.min(WALK_MAX + 22 - dx.max(0)).max(-dx.min(0));
     Particle { z, x, y, dx, rise, born, life }
@@ -660,7 +677,7 @@ fn run() {
 
         // Anti burn-in: move everything by 1 px every 2 minutes (4 positions).
         let step = (start.elapsed().as_secs() / 120) % 4;
-        let (ox, oy) = [(0, 0), (1, 0), (1, 1), (0, 1)][step as usize];
+        let (ox, oy) = [(0, 0), (1, 0), (1, -1), (0, -1)][step as usize];
 
         // --- what Clawd does this frame ---
         let mut p = Pose::default();
