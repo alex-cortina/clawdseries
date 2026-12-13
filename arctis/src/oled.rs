@@ -307,10 +307,11 @@ fn action(name: &str) -> Vec<Pose> {
             }
         }
         "hop" => {
+            // Top at -6 (the app uses -7): the headset band (row CY + 2) must stay on screen, at row 0 or lower.
             hold(&mut l, Pose { crouch: 1, ..d }, 2);
             hold(&mut l, Pose { y: -3, al: 1, ar: 1, ..d }, 1);
+            hold(&mut l, Pose { y: -5, al: 2, ar: 2, legs: [1; 4], ..d }, 2);
             hold(&mut l, Pose { y: -6, al: 2, ar: 2, legs: [1; 4], ..d }, 2);
-            hold(&mut l, Pose { y: -7, al: 2, ar: 2, legs: [1; 4], ..d }, 2);
             hold(&mut l, Pose { y: -4, al: 1, ar: 1, ..d }, 1);
             hold(&mut l, Pose { crouch: 1, ..d }, 2);
         }
