@@ -1,0 +1,17 @@
+[package]
+name = "arctis"
+version = "0.1.0"
+edition = "2021"
+description = "clawdseries: a tiny tray app for the SteelSeries Arctis Pro Wireless base station. No GG needed."
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[dependencies]
+tao = "0.38.0"
+wry = "0.58.2"
+tray-icon = "0.28.0"

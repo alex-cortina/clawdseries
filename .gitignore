@@ -1,0 +1,10 @@
+# Build output
+arctis/target/
+*.exe
+
+# Personal data the app writes next to the exe
+arctis-*.txt
+arctis-*.json
+
+# Local device lists
+tools/*.log

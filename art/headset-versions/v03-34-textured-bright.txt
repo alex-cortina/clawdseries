@@ -1,0 +1,24 @@
+3/4 view, 21x19, brighter greys so it shows on the dark page.
+
+pixels (one row per line, . = empty):
+.....................
+..........sSsSs......
+........SsSBBBSsS....
+.......SsBBB.BBBsS...
+......SsB.......BsS..
+......sB.........Bs..
+.....sBB.........BBs.
+.....SPPPP........BS.
+....PPHHMMPP.....MMs.
+...PHHCCCCMMP...MMMM.
+...PHCCCCCCMP...MDDM.
+..PHCCCCCCCCMP..MDDM.
+..PHCCCCCCCCMP..MDDM.
+..PMCCCCCCCCMP..MDDM.
+..PMCCCCCCCCMP..MDDM.
+...PMCCCCCCMP...MMMM.
+...RMMCCCCMMP....MM..
+....PPMMMMPP.........
+......PPPP...........
+
+colors: {"S":"#8a8780","s":"#6b6963","B":"#4f4d49","P":"#5a5853","H":"#f0eee6","M":"#b3b0a7","C":"#3b3a37","D":"#45443f","R":"#ff5a5f"}

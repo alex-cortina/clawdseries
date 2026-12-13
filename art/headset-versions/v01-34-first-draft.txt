@@ -1,0 +1,24 @@
+3/4 view, 21x19, first draft (never shown).
+
+pixels (one row per line, . = empty):
+.....................
+...........SSS.......
+.........SSBBBSS.....
+........SBB...BBS....
+.......SB.......BS...
+......SB.MM......BS..
+......B..MM.......B..
+.....SPPPP........BS.
+....PPMMMMPP.....MMS.
+...PMMCCCCMMP...MMMM.
+...PMCCCCCCMP...MDDM.
+..PMCCCCCCCCMP..MDDM.
+..PMCCCCCCCCMP..DDDD.
+..PMCCCCCCCCMP..MDDM.
+..PMCCCCCCCCMP..MDDM.
+...PMCCCCCCMP...MMMM.
+...RMMCCCCMMP....MM..
+....PPMMMMPP.........
+......PPPP...........
+
+colors: {"S":"#5c5b56","s":"#45443f","B":"#33322f","P":"#3a3936","H":"#d6d3ca","M":"#8f8d86","C":"#262624","D":"#2a2a28","R":"#e5484d"}
