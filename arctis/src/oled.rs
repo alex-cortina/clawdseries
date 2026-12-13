@@ -418,13 +418,14 @@ fn draw_particle(c: &mut Canvas, q: &Particle, frame: u64) {
     }
 }
 
-/// 3 x 5 small font, for "clawdseries". Each row: 3 bits, left pixel = 4.
+/// 3 x 5 small font, for "arctis.pro". Each row: 3 bits, left pixel = 4.
 #[rustfmt::skip]
 fn small(c: char) -> [u8; 5] {
     match c.to_ascii_lowercase() {
         'a' => [2, 5, 7, 5, 5], 'c' => [3, 4, 4, 4, 3], 'd' => [6, 5, 5, 5, 6], 'e' => [7, 4, 6, 4, 7],
         'i' => [7, 2, 2, 2, 7], 'l' => [4, 4, 4, 4, 7], 'r' => [6, 5, 6, 5, 5], 's' => [3, 4, 2, 1, 6],
-        'w' => [5, 5, 7, 7, 5],
+        'w' => [5, 5, 7, 7, 5], 'o' => [2, 5, 5, 5, 2], 'p' => [6, 5, 6, 4, 4], 't' => [2, 7, 2, 2, 3],
+        '.' => [0, 0, 0, 0, 2],
         _ => [0; 5],
     }
 }
@@ -441,11 +442,11 @@ fn small_text(c: &mut Canvas, x: i32, y: i32, s: &str) {
     }
 }
 
-/// Right side: small "clawdseries", then a tall battery with the percent beside it.
+/// Right side: small "arctis.pro", then a tall battery with the percent beside it.
 /// The panel is x 82-126, y 0-24: clear of the "PC" burn (x <= 79) and the bottom burn (y >= 30).
 fn draw_panel(c: &mut Canvas, info: &Reading) {
     const X: i32 = 82;
-    small_text(c, X, 1, "clawdseries");
+    small_text(c, X, 1, "arctis.pro");
 
     // Battery icon: 14 x 13 with a nub, fill = level. The percent goes beside it, in the middle.
     let (bx, by, bw, bh) = (X, 9, 14, 13);
