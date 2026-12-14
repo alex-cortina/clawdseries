@@ -20,13 +20,17 @@ const W: usize = 128;
 const H: usize = 48;
 const FPS: u64 = 12;
 
-/// The farthest right Clawd walks (screen x of his sprite column 0), so he stays clear of the "PC" burn.
-const WALK_MAX: i32 = 26;
+/// Where Clawd walks (screen x of his sprite column 0): the right half, next to the panel, so the two look
+/// centered together. At his closest, only his left arm touches the "PC" burn (the user's choice).
+const WALK_MIN: i32 = 72; // his left arm only just touches the "PC" burn (seen up to x 77)
+const WALK_MAX: i32 = 102; // widest frame (25 px, the wave) plus the anti-burn shift ends at x 127
+/// Where he starts: the middle of his walk.
+const WALK_HOME: i32 = (WALK_MIN + WALK_MAX) / 2;
 
 /// Burned-in zones (x0, y0, x1, y1, inclusive): never light these. The bottom band starts 2 rows into the burn,
 /// so Clawd can stand low enough to look right (his feet touch the burn's top edge).
-const BURNED: [(i32, i32, i32, i32); 2] = [
-    (52, 5, 79, 23),  // "PC" (seen at x 54-77, y 7-21)
+/// The "PC" burn (seen at x 54-77, y 7-21) is not in the list: Clawd may walk over it.
+const BURNED: [(i32, i32, i32, i32); 1] = [
     (0, 30, 127, 47), // speaker, volume waves, volume bar (seen from y 28)
 ];
 
@@ -442,14 +446,18 @@ fn small_text(c: &mut Canvas, x: i32, y: i32, s: &str) {
     }
 }
 
-/// Right side: small "arctis.pro", then a tall battery with the percent beside it.
-/// The panel is x 82-126, y 0-24: clear of the "PC" burn (x <= 79) and the bottom burn (y >= 30).
+/// Left side (Clawd walks on the right, as in the app): small "arctis.pro", then a tall battery with the
+/// percent beside it. The panel is x 11-52, y 7-27 (y 6-26 when shifted up): left of the "PC" burn (seen from x 54), even with the
+/// anti-burn shift, and above the bottom burn (seen from y 28).
 fn draw_panel(c: &mut Canvas, info: &Reading) {
-    const X: i32 = 82;
-    small_text(c, X, 1, "arctis.pro");
+    const X: i32 = 11;
+    // The battery's bottom (Y + 20) stays just above the bottom burn (seen from y 28). The frame hides the top rows a
+    // little, and the anti-burn shift moves the panel 1 px up half the time, so the text starts at row 7 (6 when shifted).
+    const Y: i32 = 7;
+    small_text(c, X, Y, "arctis.pro");
 
     // Battery icon: 14 x 13 with a nub, fill = level. The percent goes beside it, in the middle.
-    let (bx, by, bw, bh) = (X, 9, 14, 13);
+    let (bx, by, bw, bh) = (X, Y + 8, 14, 13);
     c.rect(bx, by, bw, 1, true);
     c.rect(bx, by + bh - 1, bw, 1, true);
     c.rect(bx, by, 1, bh, true);
@@ -482,7 +490,7 @@ pub fn preview() {
     let mut bad = 0;
     let shots: Vec<(String, i32, Pose, Mood)> = {
         let mut v = Vec::new();
-        for wx in [0, CX, WALK_MAX] {
+        for wx in [WALK_MIN, WALK_HOME, WALK_MAX] {
             v.push((format!("idle x{wx}"), wx, Pose::default(), Mood::Open));
             for name in ["wave", "hop", "dance", "vibe", "look", "wiggle", "nod"] {
                 for (i, p) in action(name).into_iter().enumerate() {
@@ -542,7 +550,7 @@ pub fn preview() {
         }
         bad += n;
         if n > 0
-            || name.ends_with(&format!(" x{CX}"))
+            || name.ends_with(&format!(" x{WALK_HOME}"))
                 && (name.starts_with("idle") || name.starts_with("hop 5") || name.starts_with("dance 0") || name.starts_with("sleep"))
         {
             out += &format!("--- {name} (lit in burned: {n}) ---\n{pic}");
@@ -570,7 +578,7 @@ impl Rng {
     }
 }
 
-/// A note (from an ear cup) or a "z" (from the headset), kept inside the free area left of x 51.
+/// A note (from an ear cup) or a "z" (from the headset), kept inside Clawd's walk area (WALK_MIN to the right edge).
 /// It rises to row TOP and no higher, so the top edge never cuts it.
 fn spawn(z: bool, right: bool, wx: i32, born: u64, dx_extra: i32) -> Particle {
     let (mut x, dx, y, rise, life) = if z {
@@ -584,7 +592,7 @@ fn spawn(z: bool, right: bool, wx: i32, born: u64, dx_extra: i32) -> Particle {
     } else {
         (wx + 1, -(3 + dx_extra % 3), CY + 3, CY + 3 - TOP, 17)
     };
-    x = x.min(WALK_MAX + 22 - dx.max(0)).max(-dx.min(0));
+    x = x.clamp(WALK_MIN - dx.min(0), W as i32 - 4 - dx.max(0));
     Particle { z, x, y, dx, rise, born, life }
 }
 
@@ -605,8 +613,8 @@ fn run() {
     let mut particles: Vec<Particle> = Vec::new();
     let mut last_z = 0;
     // Walking: where Clawd stands (screen x of sprite column 0) and where he goes.
-    let mut wx: i32 = CX;
-    let mut target: i32 = CX;
+    let mut wx: i32 = WALK_HOME;
+    let mut target: i32 = WALK_HOME;
     let mut steps: u32 = 0;
     let mut profile = active_profile();
     let mut queue: Vec<String> = Vec::new();
@@ -722,9 +730,9 @@ fn run() {
             }
         } else if frame >= next_at {
             if rng.below(3) == 0 {
-                // Walk somewhere new in the free area (x 0-26 keeps him clear of the "PC" burn).
+                // Walk somewhere new in his free area.
                 loop {
-                    target = rng.below(WALK_MAX as u64 + 1) as i32;
+                    target = WALK_MIN + rng.below((WALK_MAX - WALK_MIN) as u64 + 1) as i32;
                     if (target - wx).abs() >= 6 {
                         break;
                     }
@@ -773,8 +781,8 @@ fn run() {
                 Mood::Happy => "happy",
                 Mood::Shut => "shut",
             };
-            // The app has less room to walk: -6..6 half-cells for x 0..26 here.
-            let w = ((wx - 13) as f64 * 6.0 / 13.0).round() as i32;
+            // The app has its own room to walk: -6..6 half-cells for WALK_MIN..WALK_MAX here.
+            let w = ((wx - WALK_HOME) as f64 * 6.0 / ((WALK_MAX - WALK_MIN) / 2) as f64).round() as i32;
             let msg = format!(
                 r#"{{"x":{},"y":{},"c":{},"al":{},"ar":{},"l":[{},{},{},{}],"e":"{e}","k":[{},{}],"s":{},"h":{},"w":{w},"z":{asleep}"#,
                 p.x,
