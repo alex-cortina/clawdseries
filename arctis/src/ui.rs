@@ -16,7 +16,7 @@ use crate::settings::Settings;
 use crate::{hid, logo, oled, startup, win};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tao::dpi::LogicalSize;
+use tao::dpi::{LogicalSize, PhysicalPosition};
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
 use tao::platform::windows::WindowBuilderExtWindows;
@@ -222,6 +222,7 @@ pub fn run(start_hidden: bool) {
         let show_now = || {
             window.set_visible(true);
             window.set_minimized(false);
+            bring_on_screen(&window);
             window.set_focus();
         };
         match event {
@@ -302,6 +303,26 @@ pub fn run(start_hidden: bool) {
             _ => {}
         }
     });
+}
+
+/// Moves the window to the middle of the main screen when its title bar is on no screen. Windows parks a
+/// minimized window at -32000, and a hide while minimized can leave it there after a restore.
+fn bring_on_screen(window: &Window) {
+    let Ok(pos) = window.outer_position() else { return };
+    let w = window.outer_size().width as i32;
+    let seen = window.available_monitors().any(|m| {
+        let (mp, ms) = (m.position(), m.size());
+        pos.y >= mp.y && pos.y < mp.y + ms.height as i32 && pos.x + w > mp.x && pos.x < mp.x + ms.width as i32
+    });
+    if seen {
+        return;
+    }
+    if let Some(m) = window.primary_monitor().or_else(|| window.available_monitors().next()) {
+        let (mp, ms, ws) = (m.position(), m.size(), window.outer_size());
+        let x = mp.x + (ms.width as i32 - ws.width as i32) / 2;
+        let y = mp.y + ((ms.height as i32 - ws.height as i32) / 2).max(0);
+        window.set_outer_position(PhysicalPosition::new(x, y));
+    }
 }
 
 /// The settings page inside the window. Its messages go to the event loop as `Msg`s.

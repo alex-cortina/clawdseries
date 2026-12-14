@@ -8,3 +8,6 @@ arctis-*.json
 
 # Local device lists
 tools/*.log
+
+# Pixel-art versions and mockups (kept local)
+art/
