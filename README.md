@@ -1,8 +1,8 @@
-﻿# clawdseries
+# clawdseries
 
 <img src="screenshot.png" alt="clawdseries settings window" width="300">
 
-**Arctis Pro Wireless Â· Windows tray app Â· Rust Â· Version 0.1.0**
+**Arctis Pro Wireless · Windows tray app · Rust · Version 0.1.0**
 
 A small Windows tray app for the Arctis Pro Wireless headset and its base station.
 It is a personal hobby project, used in place of the vendor software.
