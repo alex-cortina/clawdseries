@@ -1,5 +1,7 @@
 # clawdseries
 
+<img src="screenshot.png" alt="clawdseries settings window">
+
 **Arctis Pro Wireless · Windows tray app · Rust · Version 0.1.0**
 
 A small Windows tray app for the Arctis Pro Wireless headset and its base station.
@@ -25,13 +27,14 @@ Not affiliated with or endorsed by SteelSeries. "Arctis" is a SteelSeries tradem
 
 ## Install
 
-1. Build the app:
+1. Get the code and build the app:
    ```powershell
-   cd arctis
+   git clone https://github.com/alex-cortina/clawdseries.git
+   cd clawdseries\arctis
    cargo build --release
    cargo test --release
    ```
-2. Copy `arctis\target\release\arctis.exe` to any folder.
+2. Copy `target\release\arctis.exe` to any folder.
    You can give it any name, such as `clawdseries.exe`.
 3. Run it. Use `--tray` to start hidden in the tray.
 
