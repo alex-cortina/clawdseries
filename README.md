@@ -1,6 +1,6 @@
 # clawdseries
 
-<img src="screenshot.png" alt="clawdseries settings window" width="300">
+<img src="screenshot.png" alt="clawdseries settings window" width="220">
 
 **Arctis Pro Wireless · Windows tray app · Rust · Version 0.1.0**
 
