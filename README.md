@@ -8,8 +8,6 @@ A small Windows tray app for the Arctis Pro Wireless headset and its base statio
 It is a personal hobby project, used in place of the vendor software.
 It changes the headset settings, shows the battery, and draws an animated pixel Clawd on the base station screen.
 
-Not affiliated with or endorsed by SteelSeries. "Arctis" is a SteelSeries trademark.
-
 ## Features
 
 - Changes headset settings: EQ presets, DTS Headphone:X, volume limiter, sidetone, auto-off, mic LED, Bluetooth options, and the base station screen.
