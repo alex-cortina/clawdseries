@@ -1,10 +1,12 @@
-//! The base station screen (128 x 48, one bit per pixel): an animated pixel Clawd plus the profile,
-//! the battery and DTS.
+//! The base station screen (128 x 48, one bit per pixel): a still pixel Clawd plus the battery.
+//! The moving Clawd lives in the app window only (see `run`); the screen gets one picture every 5 s (see `show`).
 //!
 //! Screen protocol (from loteran/Arctis-Sound-Manager, verified on this base station, tools/oled-test.ps1):
 //!   Output report  D0 01 0F = take the screen   D1 00 10 = set write offset   D0 00 00 = give it back
 //!   Feature report (1025 bytes): [00] D2 00 <768 bytes>; byte (y/8)*128 + x, bit y%8 (bit 0 = top).
-//! The base station takes its screen back by itself after a few seconds, so we take it again every 5 s.
+//! The base station takes its screen back by itself (0F = 15 s), so we take it again every 5 s.
+//! Keep it this slow: up to 12 pictures a second made the screen scroll, jump and flash (2026-12-15), until the
+//! base station was restarted. The steps and waits are the ones of tools/oled-test.ps1.
 //!
 //! Burn-in (tools/burnin-test.ps1, photo 2026-12-12): the old home screen burned "PC" into the top middle
 //! and the speaker / volume bar into the whole bottom band. Lit pixels show burn-in; dark ones do not.
@@ -38,12 +40,18 @@ const BURNED: [(i32, i32, i32, i32); 1] = [
 const TAKE_SCREEN: [u8; 3] = [0xD0, 0x01, 0x0F];
 const SET_OFFSET: [u8; 3] = [0xD1, 0x00, 0x10];
 const GIVE_BACK: [u8; 3] = [0xD0, 0x00, 0x00];
+/// How often the picture is sent, and the waits after TAKE_SCREEN and after SET_OFFSET.
+const SEND_EVERY: Duration = Duration::from_secs(5);
+const TAKE_GAP: Duration = Duration::from_millis(250);
+const OFFSET_GAP: Duration = Duration::from_millis(50);
 
 // ---------- shared state ----------
 
 /// The latest battery reading (for the panel and for sleeping when the headset is off).
 static INFO: Mutex<Reading> = Mutex::new(Reading::NO_BASE);
 static ENABLED: AtomicBool = AtomicBool::new(true);
+/// Clawd sleeps (no sound, or the headset is off): his eyes are shut on the screen too.
+static ASLEEP: AtomicBool = AtomicBool::new(false);
 static RUNNING: AtomicBool = AtomicBool::new(false);
 /// Receives each frame's pose (JSON).
 type PoseSink = Box<dyn Fn(String) + Send>;
@@ -94,6 +102,7 @@ pub fn start() {
         return;
     }
     std::thread::spawn(run);
+    std::thread::spawn(show);
 }
 
 /// Gives the screen back to the base station (on Quit).
@@ -596,13 +605,75 @@ fn spawn(z: bool, right: bool, wx: i32, born: u64, dx_extra: i32) -> Particle {
     Particle { z, x, y, dx, rise, born, life }
 }
 
+/// The headset must stay off (or on) this long before Clawd leaves (or takes) the screen, so a dying battery
+/// or one missed read does not make him come and go.
+const HEADSET_SETTLE: Duration = Duration::from_secs(3);
+
+/// The base station screen: one still picture every SEND_EVERY. Clawd stands somewhere else every 2 minutes, and
+/// the whole picture moves by 1 px, so no pixel stays lit for long.
+fn show() {
+    const SPOTS: [i32; 4] = [WALK_HOME, WALK_MIN, WALK_HOME + 6, WALK_MAX];
+    let start = Instant::now();
+    let mut last_send: Option<Instant> = None;
+    let mut owned = false;
+    // Headset off: the base station shows its own screen, so Clawd leaves it until the headset is back.
+    let mut headset_off = false;
+    let mut settled = Instant::now();
+    loop {
+        std::thread::sleep(Duration::from_millis(200));
+        let info = *INFO.lock().unwrap_or_else(|e| e.into_inner());
+        if info.online != headset_off {
+            settled = Instant::now();
+        } else if settled.elapsed() >= HEADSET_SETTLE {
+            headset_off = !info.online;
+        }
+        if !ENABLED.load(Ordering::Relaxed) || headset_off {
+            if owned {
+                let _io = hid::lock();
+                if let Ok(d) = hid::open_base() {
+                    let _ = d.command(&GIVE_BACK);
+                }
+                owned = false;
+            }
+            last_send = None;
+            continue;
+        }
+        if last_send.is_some_and(|t| t.elapsed() < SEND_EVERY) {
+            continue;
+        }
+        last_send = Some(Instant::now()); // also after a failed send: wait before the next try
+
+        let step = (start.elapsed().as_secs() / 120) as usize;
+        let (ox, oy) = [(0, 0), (1, 0), (1, -1), (0, -1)][step % 4];
+        let mut c = Canvas::new(ox, oy);
+        let mut cl = Canvas::new(ox + SPOTS[step % SPOTS.len()] - CX, oy);
+        let mood = if ASLEEP.load(Ordering::Relaxed) { Mood::Shut } else { Mood::Open };
+        draw_clawd(&mut cl, &Pose::default(), mood, (0, 0));
+        for y in 0..H {
+            for x in 0..W {
+                c.px[y][x] |= cl.px[y][x];
+            }
+        }
+        draw_panel(&mut c, &info);
+        c.assert_safe();
+
+        let _io = hid::lock();
+        let Ok(d) = hid::open_base() else { continue };
+        if d.command(&TAKE_SCREEN).is_err() {
+            continue;
+        }
+        owned = true;
+        std::thread::sleep(TAKE_GAP);
+        if d.command(&SET_OFFSET).is_ok() {
+            std::thread::sleep(OFFSET_GAP);
+            let _ = d.feature(&c.report());
+        }
+    }
+}
+
+/// The moving Clawd: works out each frame's pose and sends it to the app window. Draws nothing on the base station.
 fn run() {
     let start = Instant::now();
-    let mut dev: Option<hid::Device> = None;
-    let mut last_take = Instant::now() - Duration::from_secs(60);
-    let mut last_sent: Vec<u8> = Vec::new();
-    let mut owned = false;
-
     let mut rng = Rng(start.elapsed().subsec_nanos() as u64 | 1);
     let mut frame: u64 = 0;
     // The current action (its frames and the frame it began), and when the next one starts.
@@ -610,8 +681,6 @@ fn run() {
     let mut next_at: u64 = u64::MAX;
     let mut blink = 0;
     let mut next_blink = 30;
-    let mut particles: Vec<Particle> = Vec::new();
-    let mut last_z = 0;
     // Walking: where Clawd stands (screen x of sprite column 0) and where he goes.
     let mut wx: i32 = WALK_HOME;
     let mut target: i32 = WALK_HOME;
@@ -630,17 +699,6 @@ fn run() {
     loop {
         let tick = Instant::now();
         frame += 1;
-
-        // Screen off in the tray menu: give it back, but Clawd keeps living (the app window copies him).
-        let enabled = ENABLED.load(Ordering::Relaxed);
-        if !enabled && owned {
-            let _io = hid::lock();
-            if let Some(d) = &dev {
-                let _ = d.command(&GIVE_BACK);
-            }
-            owned = false;
-            last_sent.clear();
-        }
 
         // Every 2 s: a new profile -> wave (unless the app already asked for its own move).
         if frame.is_multiple_of(FPS * 2) {
@@ -673,6 +731,7 @@ fn run() {
             act = Some((action("hop"), frame)); // wakes up with a hop, as in the app
         }
         was_asleep = asleep;
+        ASLEEP.store(asleep, Ordering::Relaxed);
         // The app asked for moves (only sound wakes him, so not while asleep).
         let asked = std::mem::take(&mut *REQUEST.lock().unwrap_or_else(|e| e.into_inner()));
         if !asked.is_empty() {
@@ -684,20 +743,12 @@ fn run() {
             }
         }
 
-        // Anti burn-in: move everything by 1 px every 2 minutes (4 positions).
-        let step = (start.elapsed().as_secs() / 120) % 4;
-        let (ox, oy) = [(0, 0), (1, 0), (1, -1), (0, -1)][step as usize];
-
         // --- what Clawd does this frame ---
         let mut p = Pose::default();
         let mut look = (0, 0);
         let mut note_now = 0;
         if asleep {
             p = Pose { crouch: ((frame / 12) % 2) as i32, ..p }; // slow breathing
-            if frame >= last_z + 16 {
-                last_z = frame;
-                particles.push(spawn(true, true, wx, frame, 0));
-            }
         } else if let Some((list, f0)) = &act {
             // An action may be set to begin a few frames later (the hello wave); until then, stand still.
             if frame >= *f0 {
@@ -711,7 +762,6 @@ fn run() {
                 } else {
                     p = list[i];
                     if p.note != 0 {
-                        particles.push(spawn(false, p.note > 0, wx, frame, rng.below(3) as i32));
                         note_now = p.note;
                     }
                 }
@@ -752,7 +802,6 @@ fn run() {
             }
         }
         if !asleep && last_sound.elapsed() < Duration::from_millis(1500) && frame >= next_note {
-            particles.push(spawn(false, note_right, wx, frame, rng.below(3) as i32));
             note_now = if note_right { 1 } else { -1 };
             note_right = !note_right;
             next_note = frame + 10 + rng.below(6); // about one note a second
@@ -804,53 +853,6 @@ fn run() {
                     f(format!(r#"{msg},"n":{note_now}}}"#));
                 }
                 last_msg = msg;
-            }
-        }
-
-        // --- draw ---
-        let mut c = Canvas::new(ox, oy);
-        let mut cl = Canvas::new(ox + wx - CX, oy); // Clawd's own layer, moved to where he stands
-        draw_clawd(&mut cl, &p, mood, look);
-        for y in 0..H {
-            for x in 0..W {
-                c.px[y][x] |= cl.px[y][x];
-            }
-        }
-        particles.retain(|q| frame < q.born + q.life);
-        for q in &particles {
-            draw_particle(&mut c, q, frame);
-        }
-        draw_panel(&mut c, &info);
-        c.assert_safe();
-
-        // --- send ---
-        let report = c.report();
-        let retake = last_take.elapsed() >= Duration::from_secs(5);
-        if enabled && (report != last_sent || retake) {
-            let _io = hid::lock();
-            if dev.is_none() {
-                dev = hid::open_base().ok();
-            }
-            let ok = match &dev {
-                Some(d) => {
-                    let mut ok = true;
-                    if retake || !owned {
-                        ok &= d.command(&TAKE_SCREEN).is_ok();
-                        std::thread::sleep(Duration::from_millis(40));
-                        last_take = Instant::now();
-                        owned = true;
-                    }
-                    ok &= d.command(&SET_OFFSET).is_ok();
-                    ok && d.feature(&report).is_ok()
-                }
-                None => false,
-            };
-            if ok {
-                last_sent = report;
-            } else {
-                dev = None; // unplugged or busy: open again next time
-                owned = false;
-                last_take = Instant::now(); // retry in 5 s, not every frame
             }
         }
 
